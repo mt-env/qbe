@@ -584,6 +584,9 @@ void filluse(Fn *);
 void ssa(Fn *);
 void ssacheck(Fn *);
 
+/* inline.c */
+void inline_fn();
+
 /* copy.c */
 void narrowpars(Fn *fn);
 Ref copyref(Fn *, Blk *, Ins *);
