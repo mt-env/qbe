@@ -6,7 +6,7 @@
  *
  * performs all necessary inlining
  */
-void inline_program(Fn **program, InlineOpt opt) {
+void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
   switch (opt) {
   case InlineNone:
     return;

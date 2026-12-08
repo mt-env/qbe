@@ -591,7 +591,7 @@ void ssa(Fn *);
 void ssacheck(Fn *);
 
 /* inline.c */
-void inline_program(Fn **program, InlineOpt opt);
+void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt);
 
 /* copy.c */
 void narrowpars(Fn *fn);

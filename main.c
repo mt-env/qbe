@@ -38,7 +38,8 @@ static Target *tlist[] = {
 static FILE *outf;
 static int dbg;
 
-static Fn** program;
+static Fn** funcs; // array of all functions in the program
+static uint num_funcs; // number of functions in the program
 
 static void compile_all(Fn** fn) {
 	// TODO - call compilation on all of these
@@ -50,14 +51,13 @@ data(Dat *d)
 	if (dbg)
 		return;
 	emitdat(d, outf);
-	if (d->type == DEnd) {
+	if (d->type == DEnd)
 		fputs("/* end data */\n\n", outf);
-		freeall();
-	}
 }
 
-static void collect_func(Fn* fn) {
-	// TODO - add to program variable
+static void collect_func(Fn *fn) {
+	vgrow(&funcs, num_funcs + 1);
+	funcs[num_funcs++] = fn;
 }
 
 static void
@@ -128,7 +128,6 @@ optimize_func(Fn *fn)
 		fprintf(outf, "/* end function %s */\n\n", fn->name);
 	} else
 		fprintf(stderr, "\n");
-	freeall();
 }
 
 static void
@@ -148,6 +147,7 @@ main(int ac, char *av[])
 
 	T = Deftgt;
 	outf = stdout;
+	funcs = vnew(0, sizeof funcs[0], PHeap);
 	inline_opt = InlineNone;
 	while ((c = getopt(ac, av, "hd:i:o:t:")) != -1)
 		switch (c) {
@@ -227,11 +227,14 @@ main(int ac, char *av[])
 			}
 		}
 		parse(inf, f, dbgfile, data, collect_func);
-		inline_program(program, inline_opt);
-		compile_all(program);
+		inline_program(funcs, num_funcs, inline_opt);
+		compile_all(funcs);
+		num_funcs = 0;
+		freeall();
 		fclose(inf);
 	} while (++optind < ac);
 
+	vfree(funcs);
 	if (!dbg)
 		T.emitfin(outf);
 
