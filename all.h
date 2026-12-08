@@ -467,6 +467,12 @@ struct Dat {
 	char isstr;
 };
 
+typedef enum InlineOpt {
+  InlineAll,  // always inline
+  InlineNone, // never inline
+  InlineSome, // heuristic from cooper/torczon
+} InlineOpt;
+
 /* main.c */
 extern Target T;
 extern char debug['Z'+1];
@@ -585,7 +591,7 @@ void ssa(Fn *);
 void ssacheck(Fn *);
 
 /* inline.c */
-void inline_fn();
+void inline_program(Fn **program, InlineOpt opt);
 
 /* copy.c */
 void narrowpars(Fn *fn);

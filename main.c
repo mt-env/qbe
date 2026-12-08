@@ -38,6 +38,12 @@ static Target *tlist[] = {
 static FILE *outf;
 static int dbg;
 
+static Fn** program;
+
+static void compile_all(Fn** fn) {
+	// TODO - call compilation on all of these
+}
+
 static void
 data(Dat *d)
 {
@@ -50,8 +56,12 @@ data(Dat *d)
 	}
 }
 
+static void collect_func(Fn* fn) {
+	// TODO - add to program variable
+}
+
 static void
-func(Fn *fn)
+optimize_func(Fn *fn)
 {
 	uint n;
 
@@ -134,10 +144,12 @@ main(int ac, char *av[])
 	FILE *inf, *hf;
 	char *f, *sep;
 	int c;
+	InlineOpt inline_opt;
 
 	T = Deftgt;
 	outf = stdout;
-	while ((c = getopt(ac, av, "hd:o:t:")) != -1)
+	inline_opt = InlineNone;
+	while ((c = getopt(ac, av, "hd:i:o:t:")) != -1)
 		switch (c) {
 		case 'd':
 			for (; *optarg; optarg++)
@@ -153,6 +165,18 @@ main(int ac, char *av[])
 					fprintf(stderr, "cannot open '%s'\n", optarg);
 					exit(1);
 				}
+			}
+			break;
+		case 'i':
+			if (strcmp(optarg, "none") == 0)
+				inline_opt = InlineNone;
+			else if (strcmp(optarg, "all") == 0)
+				inline_opt = InlineAll;
+			else if (strcmp(optarg, "some") == 0)
+				inline_opt = InlineSome;
+			else {
+				fprintf(stderr, "unknown inline optimization '%s'\n", optarg);
+				exit(1);
 			}
 			break;
 		case 't':
@@ -177,6 +201,7 @@ main(int ac, char *av[])
 			fprintf(hf, "%s [OPTIONS] {file.ssa, -}\n", av[0]);
 			fprintf(hf, "\t%-11s prints this help\n", "-h");
 			fprintf(hf, "\t%-11s output to file\n", "-o file");
+			fprintf(hf, "\t%-11s inline optimization: none, all, or some\n", "-i <mode>");
 			fprintf(hf, "\t%-11s generate for a target among:\n", "-t <target>");
 			fprintf(hf, "\t%-11s ", "");
 			for (t=tlist, sep=""; *t; t++, sep=", ") {
@@ -201,7 +226,9 @@ main(int ac, char *av[])
 				exit(1);
 			}
 		}
-		parse(inf, f, dbgfile, data, func);
+		parse(inf, f, dbgfile, data, collect_func);
+		inline_program(program, inline_opt);
+		compile_all(program);
 		fclose(inf);
 	} while (++optind < ac);
 
