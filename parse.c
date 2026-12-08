@@ -1218,7 +1218,6 @@ void
 parse(FILE *f, char *path, void dbgfile(char *), void data(Dat *), void func(Fn *))
 {
 	Lnk lnk;
-	uint n;
 
 	lexinit();
 	inf = f;
@@ -1248,15 +1247,18 @@ parse(FILE *f, char *path, void dbgfile(char *), void data(Dat *), void func(Fn 
 			parsetyp();
 			break;
 		case Teof:
-			for (n=0; n<ntyp; n++) {
-				free(typ[n].name);
-				if (typ[n].nunion)
-					vfree(typ[n].fields);
-			}
-			vfree(typ);
 			return;
 		}
 	}
+}
+
+void free_type_table(void) {
+  for (uint n = 0; n < ntyp; n++) {
+    free(typ[n].name);
+    if (typ[n].nunion)
+      vfree(typ[n].fields);
+  }
+  vfree(typ);
 }
 
 static void

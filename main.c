@@ -41,10 +41,6 @@ static int dbg;
 static Fn** funcs; // array of all functions in the program
 static uint num_funcs; // number of functions in the program
 
-static void compile_all(Fn** fn) {
-	// TODO - call compilation on all of these
-}
-
 static void
 data(Dat *d)
 {
@@ -128,6 +124,11 @@ optimize_func(Fn *fn)
 		fprintf(outf, "/* end function %s */\n\n", fn->name);
 	} else
 		fprintf(stderr, "\n");
+}
+
+static void compile_all(void) {
+  for (uint n = 0; n < num_funcs; n++)
+    optimize_func(funcs[n]);
 }
 
 static void
@@ -228,7 +229,8 @@ main(int ac, char *av[])
 		}
 		parse(inf, f, dbgfile, data, collect_func);
 		inline_program(funcs, num_funcs, inline_opt);
-		compile_all(funcs);
+		compile_all();
+		free_type_table();
 		num_funcs = 0;
 		freeall();
 		fclose(inf);

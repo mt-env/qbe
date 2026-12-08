@@ -544,6 +544,7 @@ bshas(BSet *bs, uint elt)
 /* parse.c */
 extern Op optab[NOp];
 void parse(FILE *, char *, void (char *), void (Dat *), void (Fn *));
+void free_type_table(void);
 void printfn(Fn *, FILE *);
 void printref(Ref, Fn *, FILE *);
 void err(char *, ...) __attribute__((noreturn));
