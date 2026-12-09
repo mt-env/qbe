@@ -18,6 +18,16 @@ static void set_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b,
 // returns 1 if call_graph[fn_a][fn_b] == 1, else 0
 static char get_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b);
 
+// reverse toposorts the call graph and returns an array of function ids in that
+// order callee comes before caller picks an arbitrary order when there are
+// cycles
+static uint *reverse_toposort(char *call_graph, uint num_funcs);
+
+// helper to recurisively visit all callees of a function and add them to the
+// order array
+static void visit_callees(char *call_graph, uint num_funcs, uint fn_id,
+                          char *visited, uint *order, uint *next);
+
 /**
  * program: array of function pointers
  * opt: setting of what inline heuristic to use
@@ -30,7 +40,9 @@ void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
   }
 
   char *call_graph = make_call_graph(funcs, num_funcs);
-  // TODO perform inlining
+  uint *inlining_order = reverse_toposort(call_graph, num_funcs);
+  // TODO perform inlining in this order
+  free(inlining_order);
   free(call_graph);
   return;
 }
@@ -95,4 +107,31 @@ static void set_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b,
 
 static char get_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b) {
   return call_graph[fn_a * num_funs + fn_b] != 0;
+}
+
+static uint *reverse_toposort(char *call_graph, uint num_funcs) {
+  uint *order = calloc(num_funcs, sizeof(order[0]));
+  char *visited = calloc(num_funcs, sizeof(visited[0]));
+  uint next = 0;
+  for (uint fn_id = 0; fn_id < num_funcs; fn_id++) {
+    visit_callees(call_graph, num_funcs, fn_id, visited, order, &next);
+  }
+  free(visited);
+  return order;
+}
+
+static void visit_callees(char *call_graph, uint num_funcs, uint fn_id,
+                          char *visited, uint *order, uint *next) {
+  // early return out of visited nodes
+  if (visited[fn_id])
+    return;
+
+  // dfs in post-order
+  visited[fn_id] = 1;
+  for (uint callee = 0; callee < num_funcs; callee++) {
+    if (get_edge(call_graph, num_funcs, fn_id, callee))
+      visit_callees(call_graph, num_funcs, callee, visited, order, next);
+  }
+  order[*next] = fn_id;
+  *next += 1;
 }
