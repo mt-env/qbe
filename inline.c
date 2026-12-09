@@ -1,20 +1,89 @@
 #include "all.h"
 
+// returns an n x n matrix of chars, where call_graph[i][j] == 1 if function i
+// calls function j
+static char *make_call_graph(Fn **funcs, uint num_funcs);
+
+// fills in the call graph for a single function
+static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id, char *call_graph);
+
+// returns the index of the function with the given name, or -1 if not found
+static int lookup_name(char *name, Fn **funcs, uint num_funcs);
+
+// sets the value of call_graph[fn_a][fn_b] to 1
+static void set(char *call_graph, uint num_funs, uint fn_a, uint fn_b);
+
+// returns 1 if call_graph[fn_a][fn_b] == 1, else 0
+static char is_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b);
+
 /**
  * program: array of function pointers
  * opt: setting of what inline heuristic to use
  *
- * performs all necessary inlining
+ * performs all necessary inlining, modifies `funcs` in place
  */
 void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
-  switch (opt) {
-  case InlineNone:
+  if (opt == InlineNone) {
     return;
-  case InlineAll:
-    // TODO
-    return;
-  case InlineSome:
-    // TODO
-    return;
-  };
+  }
+
+  char *call_graph = make_call_graph(funcs, num_funcs);
+  // TODO toposort, perform inlining
+  free(call_graph);
+  return;
+}
+
+static inline char *make_call_graph(Fn **funcs, uint num_funcs) {
+  char *call_graph = malloc(sizeof(char[num_funcs][num_funcs]));
+  for (uint i = 0; i < num_funcs; i++) {
+    callgraph_from_fn(funcs, num_funcs, i, call_graph);
+  }
+  return call_graph;
+}
+
+static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
+                              char *call_graph) {
+  Fn *fn = funcs[fn_id];
+  for (Blk *curr_blk = fn->start; curr_blk != NULL; curr_blk = curr_blk->link) {
+    for (uint i = 0; i < curr_blk->nins; i++) {
+      Ins curr_ins = curr_blk->ins[i];
+
+      // non-call instructions don't matter for call graph
+      if (curr_ins.op != Ocall)
+        continue;
+
+      // if the target isn't a constant, it's an indirect call
+      // i'm not doing anything with that
+      Ref target = curr_ins.arg[0];
+      if (rtype(target) != RCon)
+        continue;
+
+      // the constant has to be a C address
+      Con *con = &fn->con[target.val];
+      if (con->type != CAddr)
+        continue;
+
+      // grab the string name, look up the id, and set the call graph entry
+      char *callee_name = str(con->sym.id);
+      int other_fn_id = lookup_name(callee_name, funcs, num_funcs);
+      set(call_graph, fn_id, other_fn_id, 1);
+    }
+  }
+}
+
+static int lookup_name(char *name, Fn **funcs, uint num_funcs) {
+  for (uint i = 0; i < num_funcs; i++) {
+    if (strcmp(name, funcs[i]->name) == 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static void set(char *call_graph, uint num_funs, uint fn_a, uint fn_b) {
+  call_graph[fn_a * num_funs + fn_b] = 1;
+}
+
+static char is_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b) {
+  return call_graph[fn_a * num_funs + fn_b] != 0;
 }
