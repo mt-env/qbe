@@ -5,7 +5,8 @@
 static char *make_call_graph(Fn **funcs, uint num_funcs);
 
 // fills in the call graph for a single function
-static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id, char *call_graph);
+static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
+                              char *call_graph);
 
 // returns the index of the function with the given name, or -1 if not found
 static int lookup_name(char *name, Fn **funcs, uint num_funcs);
@@ -28,13 +29,13 @@ void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
   }
 
   char *call_graph = make_call_graph(funcs, num_funcs);
-  // TODO toposort, perform inlining
+  // TODO perform inlining
   free(call_graph);
   return;
 }
 
 static inline char *make_call_graph(Fn **funcs, uint num_funcs) {
-  char *call_graph = malloc(sizeof(char[num_funcs][num_funcs]));
+  char *call_graph = calloc(num_funcs * num_funcs, sizeof(call_graph[0]));
   for (uint i = 0; i < num_funcs; i++) {
     callgraph_from_fn(funcs, num_funcs, i, call_graph);
   }
@@ -64,8 +65,14 @@ static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
         continue;
 
       // grab the string name, look up the id, and set the call graph entry
+      //
+      // if the id doesn't exist, it's an external function that we don't track
+      // in the call graph
       char *callee_name = str(con->sym.id);
       int other_fn_id = lookup_name(callee_name, funcs, num_funcs);
+      if (other_fn_id == -1)
+        continue;
+
       set(call_graph, fn_id, other_fn_id, 1);
     }
   }
