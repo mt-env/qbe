@@ -59,6 +59,8 @@ static void collect_func(Fn *fn) {
 static void
 optimize_func(Fn *fn)
 {
+	Blk *b;
+	Ins *i;
 	uint n;
 
 	if (dbg)
@@ -113,12 +115,14 @@ optimize_func(Fn *fn)
 	simpljmp(fn);
 	fillcfg(fn);
 	assert(fn->rpo[0] == fn->start);
-	for (n=0;; n++)
-		if (n == fn->nblk-1) {
-			fn->rpo[n]->link = 0;
-			break;
-		} else
-			fn->rpo[n]->link = fn->rpo[n+1];
+	/* Inlining can remove calls and instruction selection can add them. */
+	fn->leaf = 1;
+	for (n=0; n<fn->nblk; n++) {
+		b = fn->rpo[n];
+		b->link = n+1 < fn->nblk ? fn->rpo[n+1] : 0;
+		for (i=b->ins; fn->leaf && i<&b->ins[b->nins]; i++)
+			fn->leaf = i->op != Ocall;
+	}
 	if (!dbg) {
 		T.emitfn(fn, outf);
 		fprintf(outf, "/* end function %s */\n\n", fn->name);
