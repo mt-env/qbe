@@ -11,11 +11,12 @@ static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
 // returns the index of the function with the given name, or -1 if not found
 static int lookup_name(char *name, Fn **funcs, uint num_funcs);
 
-// sets the value of call_graph[fn_a][fn_b] to 1
-static void set(char *call_graph, uint num_funs, uint fn_a, uint fn_b);
+// sets the value of call_graph[fn_a][fn_b]
+static void set_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b,
+                     char value);
 
 // returns 1 if call_graph[fn_a][fn_b] == 1, else 0
-static char is_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b);
+static char get_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b);
 
 /**
  * program: array of function pointers
@@ -73,7 +74,7 @@ static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
       if (other_fn_id == -1)
         continue;
 
-      set(call_graph, fn_id, other_fn_id, 1);
+      set_edge(call_graph, num_funcs, fn_id, other_fn_id, 1);
     }
   }
 }
@@ -87,10 +88,11 @@ static int lookup_name(char *name, Fn **funcs, uint num_funcs) {
   return -1;
 }
 
-static void set(char *call_graph, uint num_funs, uint fn_a, uint fn_b) {
-  call_graph[fn_a * num_funs + fn_b] = 1;
+static void set_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b,
+                     char value) {
+  call_graph[fn_a * num_funs + fn_b] = value;
 }
 
-static char is_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b) {
+static char get_edge(char *call_graph, uint num_funs, uint fn_a, uint fn_b) {
   return call_graph[fn_a * num_funs + fn_b] != 0;
 }
