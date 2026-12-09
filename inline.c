@@ -28,6 +28,13 @@ static uint *reverse_toposort(char *call_graph, uint num_funcs);
 static void visit_callees(char *call_graph, uint num_funcs, uint fn_id,
                           char *visited, uint *order, uint *next);
 
+// inlines the calls in the body of the given function
+static void inline_fn(Fn **funcs, uint num_funcs, uint id, char *done);
+
+// returns the id of the callee function if the target is a global address, else
+// -1
+static int callee_id(Fn *fn, Ref target, Fn **funcs, uint num_funcs);
+
 /**
  * program: array of function pointers
  * opt: setting of what inline heuristic to use
@@ -35,13 +42,26 @@ static void visit_callees(char *call_graph, uint num_funcs, uint fn_id,
  * performs all necessary inlining, modifies `funcs` in place
  */
 void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
-  if (opt == InlineNone) {
+  if (opt == InlineNone)
     return;
+
+  // Promote frontend-created slots before checking callees for allocs.
+  for (uint i = 0; i < num_funcs; i++) {
+    Fn *fn = funcs[i];
+    fillcfg(fn);
+    filluse(fn);
+    promote(fn);
   }
 
   char *call_graph = make_call_graph(funcs, num_funcs);
   uint *inlining_order = reverse_toposort(call_graph, num_funcs);
-  // TODO perform inlining in this order
+  char *done = calloc(num_funcs, sizeof(done[0]));
+  for (uint i = 0; i < num_funcs; i++) {
+    uint id = inlining_order[i];
+    inline_fn(funcs, num_funcs, id, done);
+    done[id] = 1;
+  }
+  free(done);
   free(inlining_order);
   free(call_graph);
   return;
@@ -66,27 +86,9 @@ static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
       if (curr_ins.op != Ocall)
         continue;
 
-      // if the target isn't a constant, it's an indirect call
-      // i'm not doing anything with that
-      Ref target = curr_ins.arg[0];
-      if (rtype(target) != RCon)
-        continue;
-
-      // the constant has to be a C address
-      Con *con = &fn->con[target.val];
-      if (con->type != CAddr)
-        continue;
-
-      // grab the string name, look up the id, and set the call graph entry
-      //
-      // if the id doesn't exist, it's an external function that we don't track
-      // in the call graph
-      char *callee_name = str(con->sym.id);
-      int other_fn_id = lookup_name(callee_name, funcs, num_funcs);
-      if (other_fn_id == -1)
-        continue;
-
-      set_edge(call_graph, num_funcs, fn_id, other_fn_id, 1);
+      int other_fn_id = callee_id(fn, curr_ins.arg[0], funcs, num_funcs);
+      if (other_fn_id >= 0)
+        set_edge(call_graph, num_funcs, fn_id, other_fn_id, 1);
     }
   }
 }
@@ -134,4 +136,238 @@ static void visit_callees(char *call_graph, uint num_funcs, uint fn_id,
   }
   order[*next] = fn_id;
   *next += 1;
+}
+
+static int callee_id(Fn *caller, Ref target, Fn **funcs, uint num_funcs) {
+  if (rtype(target) != RCon)
+    return -1;
+
+  Con *constant = &caller->con[target.val];
+  if (constant->type != CAddr || constant->sym.type != SGlo || constant->bits.i)
+    return -1;
+  return lookup_name(str(constant->sym.id), funcs, num_funcs);
+}
+
+static Ins *first_arg(Fn *callee, Ins *argument, Ins *call) {
+  Blk *entry = callee->start;
+  if (argument < call && argument->op == Oarge &&
+      (!entry->nins || entry->ins[0].op != Opare))
+    return argument + 1;
+  return argument;
+}
+
+static int can_inline(Fn *callee, Ins *argument, Ins *call) {
+  // This pass handles scalar calls without callee stack allocations.
+  if (callee->vararg || callee->retty >= 0 || rtype(call->arg[1]) == RType)
+    return 0;
+
+  Blk *entry = callee->start;
+  argument = first_arg(callee, argument, call);
+  Ins *end = entry->ins + entry->nins;
+  for (Ins *parameter = entry->ins; parameter < end && ispar(parameter->op);
+       parameter++, argument++) {
+    if (parameter->op == Oparc || argument == call ||
+        argument->op != Oarg + (parameter->op - Opar) ||
+        argument->cls != parameter->cls)
+      return 0;
+  }
+  if (argument != call)
+    return 0;
+
+  for (Blk *block = entry; block; block = block->link) {
+    for (uint i = 0; i < block->nins; i++)
+      if (isalloc(block->ins[i].op))
+        return 0;
+
+    int return_kind = block->jmp.type;
+    if (!isret(return_kind))
+      continue;
+    if (req(call->to, R) != (return_kind == Jret0))
+      return 0;
+    int return_class = isretbh(return_kind) ? Kw : return_kind - Jretw;
+    if (return_kind != Jret0 && return_kind != Jretc &&
+        call->cls != return_class)
+      return 0;
+  }
+  return 1;
+}
+
+static Blk *inline_blk(Fn *caller) {
+  Blk *block = newblk();
+  block->id = caller->nblk++;
+  block->name = strf(PFn, "inl.%u", block->id);
+  return block;
+}
+
+static Ref inline_ref(Ref ref, int temp_offset, Ref *constants) {
+  if (rtype(ref) == RTmp)
+    return TMP(ref.val + temp_offset);
+  if (rtype(ref) == RCon)
+    return constants[ref.val];
+  return ref;
+}
+
+static void replace_phi_pred(Blk *successor, Blk *predecessor,
+                             Blk *replacement) {
+  if (!successor)
+    return;
+  for (Phi *phi = successor->phi; phi; phi = phi->link)
+    for (uint i = 0; i < phi->narg; i++)
+      if (phi->blk[i] == predecessor)
+        phi->blk[i] = replacement;
+}
+
+static Blk *split_at_call(Fn *caller, Blk *call_block, Ins *first_argument,
+                          Ins *call, Ref result) {
+  Blk *continuation = inline_blk(caller);
+  continuation->jmp = call_block->jmp;
+  continuation->s1 = call_block->s1;
+  continuation->s2 = call_block->s2;
+  continuation->link = call_block->link;
+  replace_phi_pred(continuation->s1, call_block, continuation);
+  replace_phi_pred(continuation->s2, call_block, continuation);
+
+  uint tail_count = call_block->ins + call_block->nins - call - 1;
+  vgrow(&continuation->ins, tail_count + 1);
+  Ins *next_instruction = continuation->ins;
+  // Give the original call destination a single definition for existing phis.
+  if (!req(result, R))
+    *next_instruction++ = (Ins){Ocopy, call->cls, call->to, {result}};
+  Ins *end = icpy(next_instruction, call + 1, tail_count);
+  continuation->nins = end - continuation->ins;
+  call_block->nins = first_argument - call_block->ins;
+  return continuation;
+}
+
+static void clone_phis(Blk *clone, Blk *original, Blk **block_map,
+                       int temp_offset, Ref *constants) {
+  Phi **next_phi = &clone->phi;
+  for (Phi *phi = original->phi; phi; phi = phi->link) {
+    Phi *copy = alloc(sizeof *copy);
+    *copy = *phi;
+    copy->link = 0;
+    copy->to = inline_ref(phi->to, temp_offset, constants);
+    copy->arg = vnew(phi->narg, sizeof copy->arg[0], PFn);
+    copy->blk = vnew(phi->narg, sizeof copy->blk[0], PFn);
+    for (uint i = 0; i < phi->narg; i++) {
+      copy->arg[i] = inline_ref(phi->arg[i], temp_offset, constants);
+      copy->blk[i] = block_map[phi->blk[i]->id];
+    }
+    *next_phi = copy;
+    next_phi = &copy->link;
+  }
+}
+
+static void clone_ins(Blk *clone, Blk *original, Ins *argument, int temp_offset,
+                      Ref *constants) {
+  vgrow(&clone->ins, original->nins + 1);
+  for (uint i = 0; i < original->nins; i++) {
+    Ins copy = original->ins[i];
+    copy.to = inline_ref(copy.to, temp_offset, constants);
+    copy.arg[0] = inline_ref(copy.arg[0], temp_offset, constants);
+    copy.arg[1] = inline_ref(copy.arg[1], temp_offset, constants);
+    if (ispar(copy.op)) {
+      // Apple arm64 also extends sub-word call arguments.
+      int bind_op = isparbh(copy.op) && T.abi0 != elimsb
+                        ? Oextsb + (copy.op - Oparsb)
+                        : Ocopy;
+      copy = (Ins){bind_op, copy.cls, copy.to, {argument++->arg[0]}};
+    }
+    clone->ins[i] = copy;
+  }
+  clone->nins = original->nins;
+}
+
+static void jump_to(Blk *block, Blk *target) {
+  block->jmp.type = Jjmp;
+  block->jmp.arg = R;
+  block->s1 = target;
+  block->s2 = 0;
+}
+
+static void inline_return(Blk *block, Blk *continuation, Ref result,
+                          int result_class) {
+  if (!req(result, R)) {
+    int return_kind = block->jmp.type;
+    int copy_op = isretbh(return_kind) && T.abi0 != elimsb
+                      ? Oextsb + (return_kind - Jretsb)
+                      : Ocopy;
+    block->ins[block->nins++] =
+        (Ins){copy_op, result_class, result, {block->jmp.arg}};
+  }
+  jump_to(block, continuation);
+}
+
+static Blk *inline_call(Fn *caller, Blk *call_block, Ins *first_argument,
+                        Ins *call, Fn *callee) {
+  Ref *constants = emalloc(callee->ncon * sizeof constants[0]);
+  constants[0] = UNDEF;
+  for (int i = 1; i < callee->ncon; i++)
+    constants[i] = newcon(&callee->con[i], caller);
+
+  int temp_offset = caller->ntmp - Tmp0;
+  for (int i = Tmp0; i < callee->ntmp; i++)
+    newtmp("inl", callee->tmp[i].cls, caller);
+
+  // SSA joins the paths that write this private result.
+  Ref result = req(call->to, R) ? R : newtmp("inl", call->cls, caller);
+  Blk *continuation =
+      split_at_call(caller, call_block, first_argument, call, result);
+  Blk **block_map = emalloc(callee->nblk * sizeof block_map[0]);
+  Blk **next_block = &call_block->link;
+  for (Blk *original = callee->start; original; original = original->link) {
+    Blk *clone = inline_blk(caller);
+    block_map[original->id] = clone;
+    *next_block = clone;
+    next_block = &clone->link;
+  }
+  *next_block = continuation;
+
+  Ins *arguments = first_arg(callee, first_argument, call);
+  for (Blk *original = callee->start; original; original = original->link) {
+    Blk *clone = block_map[original->id];
+    clone_phis(clone, original, block_map, temp_offset, constants);
+    clone_ins(clone, original, arguments, temp_offset, constants);
+    clone->jmp = original->jmp;
+    clone->jmp.arg = inline_ref(original->jmp.arg, temp_offset, constants);
+    clone->s1 = original->s1 ? block_map[original->s1->id] : 0;
+    clone->s2 = original->s2 ? block_map[original->s2->id] : 0;
+    if (isret(clone->jmp.type))
+      inline_return(clone, continuation, result, call->cls);
+  }
+  jump_to(call_block, call_block->link);
+  free(constants);
+  free(block_map);
+  return continuation;
+}
+
+static void inline_fn(Fn **funcs, uint num_funcs, uint caller_id, char *done) {
+  Fn *caller = funcs[caller_id];
+  Blk *block = caller->start;
+  uint next_instruction = block->nins;
+  // Keep the caller's entry allocations in the entry block.
+  while (next_instruction && !isalloc(block->ins[next_instruction - 1].op))
+    next_instruction--;
+
+  for (; block; block = block->link, next_instruction = 0) {
+    while (next_instruction < block->nins) {
+      Ins *call = &block->ins[next_instruction++];
+      if (call->op != Ocall)
+        continue;
+
+      int callee_index = callee_id(caller, call->arg[0], funcs, num_funcs);
+      // Only expand completed callees. DFS back edges stay calls.
+      if (callee_index < 0 || !done[callee_index])
+        continue;
+
+      Ins *first_argument = call;
+      while (first_argument > block->ins && isarg((first_argument - 1)->op))
+        first_argument--;
+      if (can_inline(funcs[callee_index], first_argument, call)) {
+        block = inline_call(caller, block, first_argument, call,
+                            funcs[callee_index]);
+        next_instruction = 0;
+      }
+    }
+  }
 }
