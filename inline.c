@@ -1,12 +1,24 @@
 #include "all.h"
 
+#define INLINE_CONSTANT_ARGUMENT_THRESHOLD 1
+#define INLINE_SMALL_CALLEE_SIZE 32
+#define INLINE_RESULT_SIZE_LIMIT 256
+
+typedef struct {
+  uint incoming_sites;
+  uint outgoing_calls;
+} CallStats;
+
+typedef int (*InlineHeuristic)(Fn *caller, Fn *callee, Ins *argument,
+                               Ins *call, CallStats callee_stats);
+
 // returns an n x n matrix of chars, where call_graph[i][j] == 1 if function i
 // calls function j
-static char *make_call_graph(Fn **funcs, uint num_funcs);
+static char *make_call_graph(Fn **funcs, uint num_funcs, CallStats *call_stats);
 
 // fills in the call graph for a single function
 static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
-                              char *call_graph);
+                              char *call_graph, CallStats *call_stats);
 
 // returns the index of the function with the given name, or -1 if not found
 static int lookup_name(char *name, Fn **funcs, uint num_funcs);
@@ -29,7 +41,11 @@ static void visit_callees(char *call_graph, uint num_funcs, uint fn_id,
                           char *visited, uint *order, uint *next);
 
 // inlines the calls in the body of the given function
-static void inline_fn(Fn **funcs, uint num_funcs, uint id, char *done);
+static void inline_fn(Fn **funcs, uint num_funcs, uint id, char *done,
+                      CallStats *call_stats, InlineHeuristic heuristic);
+
+static int should_inline_some(Fn *caller, Fn *callee, Ins *argument, Ins *call,
+                              CallStats callee_stats);
 
 // returns the id of the callee function if the target is a global address, else
 // -1
@@ -45,6 +61,9 @@ void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
   if (opt == InlineNone)
     return;
 
+  // A null heuristic accepts every eligible call.
+  InlineHeuristic heuristic = opt == InlineSome ? should_inline_some : NULL;
+
   // Promote frontend-created slots before checking callees for allocs.
   for (uint i = 0; i < num_funcs; i++) {
     Fn *fn = funcs[i];
@@ -53,30 +72,32 @@ void inline_program(Fn **funcs, uint num_funcs, InlineOpt opt) {
     promote(fn);
   }
 
-  char *call_graph = make_call_graph(funcs, num_funcs);
+  CallStats *call_stats = calloc(num_funcs, sizeof(call_stats[0]));
+  char *call_graph = make_call_graph(funcs, num_funcs, call_stats);
   uint *inlining_order = reverse_toposort(call_graph, num_funcs);
   char *done = calloc(num_funcs, sizeof(done[0]));
   for (uint i = 0; i < num_funcs; i++) {
     uint id = inlining_order[i];
-    inline_fn(funcs, num_funcs, id, done);
+    inline_fn(funcs, num_funcs, id, done, call_stats, heuristic);
     done[id] = 1;
   }
   free(done);
   free(inlining_order);
   free(call_graph);
+  free(call_stats);
   return;
 }
 
-static inline char *make_call_graph(Fn **funcs, uint num_funcs) {
+static char *make_call_graph(Fn **funcs, uint num_funcs, CallStats *call_stats) {
   char *call_graph = calloc(num_funcs * num_funcs, sizeof(call_graph[0]));
   for (uint i = 0; i < num_funcs; i++) {
-    callgraph_from_fn(funcs, num_funcs, i, call_graph);
+    callgraph_from_fn(funcs, num_funcs, i, call_graph, call_stats);
   }
   return call_graph;
 }
 
 static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
-                              char *call_graph) {
+                              char *call_graph, CallStats *call_stats) {
   Fn *fn = funcs[fn_id];
   for (Blk *curr_blk = fn->start; curr_blk != NULL; curr_blk = curr_blk->link) {
     for (uint i = 0; i < curr_blk->nins; i++) {
@@ -86,9 +107,12 @@ static void callgraph_from_fn(Fn **funcs, uint num_funcs, uint fn_id,
       if (curr_ins.op != Ocall)
         continue;
 
+      call_stats[fn_id].outgoing_calls++;
       int other_fn_id = callee_id(fn, curr_ins.arg[0], funcs, num_funcs);
-      if (other_fn_id >= 0)
+      if (other_fn_id >= 0) {
+        call_stats[other_fn_id].incoming_sites++;
         set_edge(call_graph, num_funcs, fn_id, other_fn_id, 1);
+      }
     }
   }
 }
@@ -154,6 +178,45 @@ static Ins *first_arg(Fn *callee, Ins *argument, Ins *call) {
       (!entry->nins || entry->ins[0].op != Opare))
     return argument + 1;
   return argument;
+}
+
+static ulong procedure_size(Fn *fn) {
+  ulong size = 0;
+  for (Blk *block = fn->start; block; block = block->link) {
+    size++; // The terminator.
+    for (Phi *phi = block->phi; phi; phi = phi->link)
+      size++;
+    for (uint i = 0; i < block->nins; i++)
+      if (block->ins[i].op != Onop && block->ins[i].op != Odbgloc)
+        size++;
+  }
+  return size;
+}
+
+static int should_inline_some(Fn *caller, Fn *callee, Ins *argument, Ins *call,
+                              CallStats callee_stats) {
+  if (callee_stats.outgoing_calls && callee_stats.incoming_sites != 1) {
+    uint constant_arguments = 0;
+    for (Ins *arg = first_arg(callee, argument, call); arg < call; arg++)
+      if (rtype(arg->arg[0]) == RCon)
+        constant_arguments++;
+    if (constant_arguments <= INLINE_CONSTANT_ARGUMENT_THRESHOLD)
+      return 0;
+  }
+
+  ulong callee_size = procedure_size(callee);
+  if (callee_size < INLINE_SMALL_CALLEE_SIZE)
+    return 1;
+
+  // Remove the call and arguments, then add the jump into the cloned body.
+  ulong result_size = procedure_size(caller) + callee_size - (call - argument);
+  if (!req(call->to, R)) {
+    result_size++; // Copy into the original destination in the continuation.
+    for (Blk *block = callee->start; block; block = block->link)
+      if (isret(block->jmp.type))
+        result_size++;
+  }
+  return result_size < INLINE_RESULT_SIZE_LIMIT;
 }
 
 static int can_inline(Fn *callee, Ins *argument, Ins *call) {
@@ -341,7 +404,8 @@ static Blk *inline_call(Fn *caller, Blk *call_block, Ins *first_argument,
   return continuation;
 }
 
-static void inline_fn(Fn **funcs, uint num_funcs, uint caller_id, char *done) {
+static void inline_fn(Fn **funcs, uint num_funcs, uint caller_id, char *done,
+                      CallStats *call_stats, InlineHeuristic heuristic) {
   Fn *caller = funcs[caller_id];
   Blk *block = caller->start;
   uint next_instruction = block->nins;
@@ -363,11 +427,18 @@ static void inline_fn(Fn **funcs, uint num_funcs, uint caller_id, char *done) {
       Ins *first_argument = call;
       while (first_argument > block->ins && isarg((first_argument - 1)->op))
         first_argument--;
-      if (can_inline(funcs[callee_index], first_argument, call)) {
-        block = inline_call(caller, block, first_argument, call,
-                            funcs[callee_index]);
-        next_instruction = 0;
-      }
+      Fn *callee = funcs[callee_index];
+      CallStats callee_stats = call_stats[callee_index];
+      if (!can_inline(callee, first_argument, call))
+        continue;
+      if (heuristic &&
+          !heuristic(caller, callee, first_argument, call, callee_stats))
+        continue;
+
+      block = inline_call(caller, block, first_argument, call, callee);
+      call_stats[caller_id].outgoing_calls--;
+      call_stats[caller_id].outgoing_calls += callee_stats.outgoing_calls;
+      next_instruction = 0;
     }
   }
 }
